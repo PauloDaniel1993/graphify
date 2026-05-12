@@ -1,5 +1,5 @@
 # Direct LLM backend for semantic extraction — supports Claude, Kimi K2.6,
-# Gemini, and OpenAI.
+# Gemini, OpenAI, and a configurable OpenAI-compatible "custom" provider.
 # Used by `graphify extract . --backend gemini` and the benchmark scripts.
 # The default graphify pipeline uses Claude Code subagents via skill.md;
 # this module provides a direct API path for non-Claude-Code environments.
@@ -93,6 +93,16 @@ BACKENDS: dict[str, dict] = {
         "pricing": {"input": 3.0, "output": 15.0},  # USD per 1M tokens
         "temperature": 0,
         "max_tokens": 16384,
+    },
+    # OpenAI-compatible HTTP API (LM Studio, vLLM, LiteLLM proxy, corporate gateways, etc.).
+    # Set GRAPHIFY_CUSTOM_BASE_URL to the chat-completions root (see _resolve_custom_base_url).
+    "custom": {
+        "default_model": "gpt-4o-mini",
+        "model_env_key": "GRAPHIFY_CUSTOM_MODEL",
+        "env_key": "GRAPHIFY_CUSTOM_API_KEY",
+        "pricing": {"input": 0.0, "output": 0.0},
+        "temperature": 0,
+        "max_completion_tokens": 16384,
     },
 }
 
@@ -188,6 +198,63 @@ def _response_is_hollow(raw_content: str | None, parsed: dict) -> bool:
     edges = parsed.get("edges")
     hyperedges = parsed.get("hyperedges")
     return not nodes and not edges and not hyperedges
+
+
+def _normalize_openai_base_url(raw: str) -> str:
+    """Strip whitespace; ensure URL ends with /v1 for OpenAI-compatible clients."""
+    u = raw.strip().rstrip("/")
+    if not u:
+        return ""
+    if not u.endswith("/v1"):
+        u = f"{u}/v1"
+    return u
+
+
+def _is_loopback_http_url(url: str) -> bool:
+    """True if URL host is localhost / 127.0.0.1 / ::1 (for optional API key on local servers)."""
+    try:
+        from urllib.parse import urlparse
+
+        host = (urlparse(url).hostname or "").lower()
+    except Exception:
+        return False
+    return host in ("localhost", "127.0.0.1", "::1") or host.startswith("127.")
+
+
+def _resolve_custom_base_url() -> str:
+    """Return normalised GRAPHIFY_CUSTOM_BASE_URL or raise ValueError."""
+    raw = os.environ.get("GRAPHIFY_CUSTOM_BASE_URL", "")
+    base = _normalize_openai_base_url(raw)
+    if not base:
+        raise ValueError(
+            "Custom backend requires GRAPHIFY_CUSTOM_BASE_URL "
+            "(OpenAI-compatible root, e.g. http://127.0.0.1:1234/v1)."
+        )
+    return base
+
+
+def _custom_api_key_or_placeholder() -> str:
+    """API key for custom backend, or a non-empty placeholder on loopback without a key."""
+    key = _get_backend_api_key("custom")
+    if key:
+        return key
+    base = _normalize_openai_base_url(os.environ.get("GRAPHIFY_CUSTOM_BASE_URL", ""))
+    if base and _is_loopback_http_url(base):
+        print(
+            "[graphify] WARNING: custom backend with loopback GRAPHIFY_CUSTOM_BASE_URL and no "
+            "GRAPHIFY_CUSTOM_API_KEY; using a placeholder key for the HTTP client. "
+            "Set GRAPHIFY_CUSTOM_API_KEY to suppress.",
+            file=sys.stderr,
+        )
+        return "graphify-custom"
+    return ""
+
+
+def _openai_compat_base_url(backend: str) -> str:
+    """Base URL for OpenAI-compatible chat.completions (static config or custom env)."""
+    if backend == "custom":
+        return _resolve_custom_base_url()
+    return BACKENDS[backend]["base_url"]
 
 
 def _backend_env_keys(backend: str) -> list[str]:
@@ -471,6 +538,8 @@ def extract_files_direct(
             file=sys.stderr,
         )
         key = "ollama"
+    if not key and backend == "custom":
+        key = _custom_api_key_or_placeholder()
     if not key and backend != "bedrock":
         raise ValueError(
             f"No API key for backend '{backend}'. "
@@ -485,7 +554,7 @@ def extract_files_direct(
     if backend == "bedrock":
         return _call_bedrock(mdl, user_msg, max_tokens=max_out)
     return _call_openai_compat(
-        cfg["base_url"],
+        _openai_compat_base_url(backend),
         key,
         mdl,
         user_msg,
@@ -852,6 +921,8 @@ def _call_llm(prompt: str, *, backend: str, max_tokens: int = 200) -> str:
         ollama_url = os.environ.get("OLLAMA_BASE_URL", cfg.get("base_url", ""))
         _validate_ollama_base_url(ollama_url)
         key = "ollama"
+    if not key and backend == "custom":
+        key = _custom_api_key_or_placeholder()
     if not key and backend != "bedrock":
         raise ValueError(
             f"No API key for backend '{backend}'. Set {_format_backend_env_keys(backend)}."
@@ -892,7 +963,7 @@ def _call_llm(prompt: str, *, backend: str, max_tokens: int = 200) -> str:
         from openai import OpenAI
     except ImportError as exc:
         raise ImportError("openai package required for this backend") from exc
-    client = OpenAI(api_key=key, base_url=cfg["base_url"])
+    client = OpenAI(api_key=key, base_url=_openai_compat_base_url(backend))
     kwargs: dict = {
         "model": mdl,
         "messages": [{"role": "user", "content": prompt}],
@@ -903,7 +974,7 @@ def _call_llm(prompt: str, *, backend: str, max_tokens: int = 200) -> str:
         kwargs["temperature"] = temperature
     if cfg.get("reasoning_effort"):
         kwargs["reasoning_effort"] = cfg["reasoning_effort"]
-    if "moonshot" in cfg["base_url"]:
+    if "moonshot" in _openai_compat_base_url(backend):
         kwargs["extra_body"] = {"thinking": {"type": "disabled"}}
     resp = client.chat.completions.create(**kwargs)
     return resp.choices[0].message.content or ""
@@ -955,7 +1026,11 @@ def _validate_ollama_base_url(url: str) -> None:
 def detect_backend() -> str | None:
     """Return the name of whichever backend has an API key set, or None.
 
-    Priority: gemini → kimi → claude → openai → bedrock → ollama (last, opt-in).
+    Priority: gemini → kimi → claude → openai → custom (GRAPHIFY_CUSTOM_BASE_URL)
+    → bedrock → ollama (last, opt-in).
+
+    Custom is only selected when GRAPHIFY_CUSTOM_BASE_URL is set and either
+    GRAPHIFY_CUSTOM_API_KEY is set or the URL points at loopback (local server).
 
     Ollama is intentionally checked LAST so a paid API key (Anthropic/OpenAI/etc.)
     is never silently shadowed by an incidental OLLAMA_BASE_URL in the environment
@@ -966,6 +1041,11 @@ def detect_backend() -> str | None:
     for backend in ("gemini", "kimi", "claude", "openai"):
         if _get_backend_api_key(backend):
             return backend
+    custom_raw = os.environ.get("GRAPHIFY_CUSTOM_BASE_URL", "").strip()
+    if custom_raw:
+        base = _normalize_openai_base_url(custom_raw)
+        if base and (_get_backend_api_key("custom") or _is_loopback_http_url(base)):
+            return "custom"
     if os.environ.get("AWS_PROFILE") or os.environ.get("AWS_REGION") or os.environ.get("AWS_DEFAULT_REGION"):
         return "bedrock"
     ollama_url = os.environ.get("OLLAMA_BASE_URL")

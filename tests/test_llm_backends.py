@@ -15,6 +15,9 @@ def _clear_backend_env(monkeypatch):
         "MOONSHOT_API_KEY",
         "ANTHROPIC_API_KEY",
         "OPENAI_API_KEY",
+        "GRAPHIFY_CUSTOM_BASE_URL",
+        "GRAPHIFY_CUSTOM_API_KEY",
+        "GRAPHIFY_CUSTOM_MODEL",
     ):
         monkeypatch.delenv(env_key, raising=False)
 
@@ -95,6 +98,62 @@ def test_missing_gemini_key_names_both_supported_env_vars(monkeypatch):
         llm.extract_files_direct([Path("missing.md")], backend="gemini")
 
     assert "GEMINI_API_KEY or GOOGLE_API_KEY" in str(exc.value)
+
+
+def test_custom_backend_registered():
+    assert "custom" in llm.BACKENDS
+
+
+def test_custom_missing_base_url_raises(monkeypatch):
+    _clear_backend_env(monkeypatch)
+    monkeypatch.setenv("GRAPHIFY_CUSTOM_API_KEY", "x")
+    with pytest.raises(ValueError) as exc:
+        llm.extract_files_direct([Path("missing.md")], backend="custom")
+    assert "GRAPHIFY_CUSTOM_BASE_URL" in str(exc.value)
+
+
+def test_extract_files_direct_routes_custom_through_openai_compat(tmp_path, monkeypatch):
+    _clear_backend_env(monkeypatch)
+    monkeypatch.setenv("GRAPHIFY_CUSTOM_BASE_URL", "http://127.0.0.1:9999")
+    monkeypatch.setenv("GRAPHIFY_CUSTOM_MODEL", "my-model")
+    source = tmp_path / "note.md"
+    source.write_text("# Architecture\n")
+    result = {"nodes": [], "edges": [], "hyperedges": [], "input_tokens": 1, "output_tokens": 1}
+
+    with patch("graphify.llm._call_openai_compat", return_value=result) as call:
+        assert llm.extract_files_direct([source], backend="custom", root=tmp_path) is result
+
+    assert call.call_args.args[0] == "http://127.0.0.1:9999/v1"
+    assert call.call_args.args[2] == "my-model"
+
+
+def test_detect_backend_custom_loopback_without_api_key(monkeypatch):
+    _clear_backend_env(monkeypatch)
+    monkeypatch.delenv("OLLAMA_BASE_URL", raising=False)
+    monkeypatch.delenv("AWS_PROFILE", raising=False)
+    monkeypatch.delenv("AWS_REGION", raising=False)
+    monkeypatch.delenv("AWS_DEFAULT_REGION", raising=False)
+    monkeypatch.setenv("GRAPHIFY_CUSTOM_BASE_URL", "http://localhost:8080")
+    assert llm.detect_backend() == "custom"
+
+
+def test_detect_backend_custom_remote_with_api_key(monkeypatch):
+    _clear_backend_env(monkeypatch)
+    monkeypatch.delenv("OLLAMA_BASE_URL", raising=False)
+    monkeypatch.setenv("GRAPHIFY_CUSTOM_BASE_URL", "https://api.example.com")
+    monkeypatch.setenv("GRAPHIFY_CUSTOM_API_KEY", "secret")
+    assert llm.detect_backend() == "custom"
+
+
+def test_detect_backend_skips_custom_remote_without_api_key(monkeypatch):
+    _clear_backend_env(monkeypatch)
+    monkeypatch.delenv("OLLAMA_BASE_URL", raising=False)
+    monkeypatch.delenv("AWS_PROFILE", raising=False)
+    monkeypatch.delenv("AWS_REGION", raising=False)
+    monkeypatch.delenv("AWS_DEFAULT_REGION", raising=False)
+    monkeypatch.setenv("GRAPHIFY_CUSTOM_BASE_URL", "https://api.example.com/v1")
+    monkeypatch.delenv("GRAPHIFY_CUSTOM_API_KEY", raising=False)
+    assert llm.detect_backend() is None
 
 
 # ---------------------------------------------------------------------------

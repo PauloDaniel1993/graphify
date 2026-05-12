@@ -1174,7 +1174,7 @@ def main() -> None:
         print("    --top-k-edges N         per-symbol outbound edges in inspector (default 12)")
         print("    --label NAME            project label in header")
         print("  extract <path>          headless full extraction (AST + semantic LLM) for CI/scripts")
-        print("    --backend B             gemini|kimi|claude|openai|ollama (default: whichever API key is set)")
+        print("    --backend B             gemini|kimi|claude|openai|ollama|custom (default: whichever API key is set)")
         print("    --model M               override backend default model")
         print("    --max-workers N         AST extraction subprocess count (default: cpu_count)")
         print("    --token-budget N        per-chunk token cap for semantic extraction (default: 60000)")
@@ -2251,7 +2251,7 @@ def main() -> None:
         # has an API key set.
         if len(sys.argv) < 3:
             print(
-                "Usage: graphify extract <path> [--backend gemini|kimi|claude|openai|ollama] "
+                "Usage: graphify extract <path> [--backend gemini|kimi|claude|openai|ollama|custom] "
                 "[--model M] [--out DIR] [--google-workspace] [--no-cluster] "
                 "[--max-workers N] [--token-budget N] [--max-concurrency N] "
                 "[--api-timeout S]",
@@ -2363,6 +2363,8 @@ def main() -> None:
             extract_corpus_parallel as _extract_corpus_parallel,
             _format_backend_env_keys,
             _get_backend_api_key,
+            _is_loopback_http_url,
+            _normalize_openai_base_url,
         )
         if backend is None:
             backend = _detect_backend()
@@ -2370,7 +2372,9 @@ def main() -> None:
                 print(
                     "error: no LLM API key found. Set GEMINI_API_KEY or GOOGLE_API_KEY "
                     "(gemini), MOONSHOT_API_KEY (kimi), ANTHROPIC_API_KEY (claude), "
-                    "or OPENAI_API_KEY (openai), or pass --backend.",
+                    "OPENAI_API_KEY (openai), GRAPHIFY_CUSTOM_BASE_URL (+ optional "
+                    "GRAPHIFY_CUSTOM_API_KEY) for a custom OpenAI-compatible endpoint, "
+                    "or pass --backend.",
                     file=sys.stderr,
                 )
                 sys.exit(1)
@@ -2381,6 +2385,14 @@ def main() -> None:
                 file=sys.stderr,
             )
             sys.exit(1)
+        if backend == "custom":
+            if not _normalize_openai_base_url(os.environ.get("GRAPHIFY_CUSTOM_BASE_URL", "")):
+                print(
+                    "error: --backend custom requires GRAPHIFY_CUSTOM_BASE_URL "
+                    "(OpenAI-compatible root, e.g. http://127.0.0.1:1234/v1).",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
         if not _get_backend_api_key(backend):
             # Ollama on a loopback URL ignores auth entirely; don't block
             # the run just because OLLAMA_API_KEY is unset (issue #792).
@@ -2401,6 +2413,11 @@ def main() -> None:
                     host in ("localhost", "127.0.0.1", "::1")
                     or host.startswith("127.")
                 )
+            elif backend == "custom":
+                custom_url = _normalize_openai_base_url(
+                    os.environ.get("GRAPHIFY_CUSTOM_BASE_URL", "")
+                )
+                allow_no_key = bool(custom_url) and _is_loopback_http_url(custom_url)
             if not allow_no_key:
                 print(
                     f"error: backend '{backend}' requires {_format_backend_env_keys(backend)} to be set.",
